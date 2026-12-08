@@ -2,8 +2,9 @@ import {
   convertToModelMessages,
   createUIMessageStream,
   createUIMessageStreamResponse,
-  stepCountIs,
+  isStepCount,
   streamText,
+  toUIMessageStream,
 } from "ai";
 import { createTools } from "./tools";
 import type { MyUIMessage } from "./types";
@@ -81,13 +82,15 @@ User question: ${userQuestion}`,
 
     const stream = createUIMessageStream({
       originalMessages: messages,
-      execute: ({ writer }) => {
+      onError: getErrorMessage,
+      execute: async ({ writer }) => {
+        const tools = createTools(writer);
         const result = streamText({
           model: "openai/gpt-4.1-mini",
-          messages: convertToModelMessages(processedMessages),
-          stopWhen: stepCountIs(10),
-          tools: createTools(writer),
-          system: createSystemPrompt(currentRoute),
+          messages: await convertToModelMessages(processedMessages),
+          stopWhen: isStepCount(10),
+          tools,
+          instructions: createSystemPrompt(currentRoute),
           prepareStep: ({ stepNumber }) => {
             if (stepNumber === 0) {
               return { toolChoice: { type: "tool", toolName: "search_docs" } };
@@ -95,7 +98,13 @@ User question: ${userQuestion}`,
           },
         });
 
-        writer.merge(result.toUIMessageStream());
+        writer.merge(
+          toUIMessageStream({
+            stream: result.stream,
+            tools,
+            onError: getErrorMessage,
+          })
+        );
       },
     });
 
@@ -114,3 +123,19 @@ User question: ${userQuestion}`,
     );
   }
 }
+
+const getErrorMessage = (error: unknown) => {
+  if (error === null || error === undefined) {
+    return "unknown error";
+  }
+
+  if (typeof error === "string") {
+    return error;
+  }
+
+  if (error instanceof Error) {
+    return error.message;
+  }
+
+  return JSON.stringify(error);
+};
