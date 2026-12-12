@@ -1,0 +1,95 @@
+---
+title: Switch to Sequenzy
+description: Send contact form notifications through Sequenzy with the existing React Email template.
+type: integration
+summary: Replace Resend in the web contact action while keeping rate limiting and React Email.
+prerequisites:
+  - /docs/packages/email
+---
+
+The web contact form sends a notification to your team. Keep the existing
+`ContactTemplate` and render it to HTML before calling Sequenzy.
+
+## Install the client
+
+From the repository root, run:
+
+```bash
+cd packages/email
+bun add sequenzy@^2
+bun remove resend
+```
+
+If you added other Resend callers, migrate them before removing the package.
+
+## Configure the sender
+
+Verify a sending domain in Sequenzy and create an API key with permission to
+send transactional email. Use a monitored address on that domain because the
+contact action also delivers notifications there.
+
+In `packages/email/keys.ts`, rename `RESEND_FROM` to `SEQUENZY_FROM` and
+`RESEND_TOKEN` to `SEQUENZY_API_KEY` in both `server` and `runtimeEnv`.
+Replace the Resend prefix check with these server validators:
+
+```ts
+SEQUENZY_FROM: z.string().email().optional(),
+SEQUENZY_API_KEY: z.string().min(1).optional(),
+```
+
+Update the matching entries in the app, API and web environment examples.
+Set the actual values in `apps/web/.env.local` and the web deployment's
+server environment. Keep the key out of client code and version control.
+
+## Export the email client
+
+Replace `packages/email/index.ts` with:
+
+```ts
+import { SequenzyClient } from "sequenzy";
+import { keys } from "./keys";
+
+export { render } from "@react-email/components";
+
+const { SEQUENZY_API_KEY } = keys();
+
+export const sequenzy = SEQUENZY_API_KEY
+  ? new SequenzyClient({ apiKey: SEQUENZY_API_KEY, maxRetries: 0 })
+  : undefined;
+```
+
+Disabling automatic retries avoids sending a second notification if the
+first request succeeded but its response timed out.
+
+## Update the contact action
+
+In `apps/web/app/[locale]/contact/actions/contact.tsx`, change the import
+from `@repo/email` to `import { render, sequenzy } from "@repo/email";`.
+Keep the rate limiter, error handling and return value. Replace the
+configuration check and send call inside the existing `try` block:
+
+```tsx
+if (!(sequenzy && env.SEQUENZY_FROM)) {
+  throw new Error("Email is not configured.");
+}
+
+await sequenzy.transactional.send({
+  from: env.SEQUENZY_FROM,
+  to: env.SEQUENZY_FROM,
+  subject: "Contact form submission",
+  replyTo: email,
+  html: await render(
+    <ContactTemplate email={email} message={message} name={name} />
+  ),
+});
+```
+
+Only the reply address comes from the visitor. Keeping the recipient fixed
+prevents visitors from using the form to send mail to arbitrary addresses.
+
+## Verify the migration
+
+Restart the web app. Submit the contact form using an address you control.
+Check that your team inbox receives the rendered message and that Reply
+targets the visitor. With the key unset, the action should return
+`Email is not configured.` without attempting a send.
