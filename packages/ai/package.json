@@ -11,6 +11,7 @@
     "@t3-oss/env-nextjs": "^0.13.10",
     "ai": "^6.0.116",
     "react": "19.2.4",
+    "react-dom": "19.2.4",
     "streamdown": "^2.4.0",
     "tailwind-merge": "^3.5.0",
     "zod": "^4.3.6"
