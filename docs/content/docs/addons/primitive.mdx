@@ -1,0 +1,186 @@
+---
+title: Primitive
+description: Run a conversion analysis outside the request that serves your feature flag.
+type: integration
+summary: Compare two rollout groups in an optional Node worker and recover an interrupted submission.
+related:
+  - /docs/packages/flags
+  - /docs/packages/analytics/product
+---
+
+When reviewing a [feature flag](/docs/packages/flags), you might want to know how much the conversion difference changes when you sample different days. This example resamples daily counts a million times. Try it locally first. If this fits your existing reporting schedule, you can stop there.
+
+For a longer analysis, Primitive can run the calculation while your app keeps serving requests. This optional module runs separately under Node 24. It leaves the Bun apps, flag evaluation, and cron configuration unchanged.
+
+## Prepare a snapshot
+
+From the next-forge root, use Node 24.20 or later on the 24.x line and npm 11. Start in a clean checkout where `tools/flag-review` does not exist. This keeps the example outside the Bun workspaces.
+
+```sh
+mkdir -p tools/flag-review/jobs tools/flag-review/snapshots
+cd tools/flag-review
+printf '%s\n' '{"private":true,"type":"module"}' > package.json
+npm install --workspaces=false --ignore-scripts --save-exact @primitivesystemsdev/sdk@0.2.0 zod@4.6.7
+```
+
+Use [product analytics](/docs/packages/analytics/product) to count eligible users and conversions in each arm. Count each user once, on the day of first assignment, after the same conversion window has elapsed. Each row contains control users, control conversions, variant users, and variant conversions. Include 2 to 366 complete days with 1 to 1,000,000 users per arm per day. Only use approved, non-sensitive aggregates. Keep raw events, user IDs, credentials, and private cohorts out of the snapshot. Exclude real snapshots from version control.
+
+```json title="snapshots/example.json"
+{"days":[[100,10,100,20],[200,40,200,60]]}
+```
+
+## Resample whole days
+
+Draw each day with replacement, keeping the two groups together. Compare conversions divided by users across all sampled rows. A fixed seed makes the calculation reproducible. The result contains the 2.5th, 50th, and 97.5th percentiles of the variant rate minus the control rate in basis points.
+
+```ts title="jobs/flag-review.ts"
+import { defineJob } from "@primitivesystemsdev/sdk";
+import { z } from "zod";
+
+const count = z.int().min(0).max(1_000_000);
+const day = z.tuple([count, count, count, count]).refine(
+  ([a, x, b, y]) => a > 0 && b > 0 && x <= a && y <= b
+);
+export const snapshot = z.strictObject({ days: z.array(day).min(2).max(366) });
+
+export async function summarize({ days }: z.infer<typeof snapshot>, signal: AbortSignal) {
+  const lifts = new Int32Array(1_000_000);
+  let seed = 817;
+  for (let i = 0; i < lifts.length; i++) {
+    if (i % 10_000 === 0) {
+      await new Promise<void>((done) => setImmediate(done));
+      signal.throwIfAborted();
+    }
+    let a = 0, x = 0, b = 0, y = 0;
+    for (let j = 0; j < days.length; j++) {
+      seed = (seed * 48271) % 2147483647;
+      const row = days[Math.floor((seed / 2147483647) * days.length)]!;
+      a += row[0];
+      x += row[1];
+      b += row[2];
+      y += row[3];
+    }
+    lifts[i] = Math.round(10_000 * (y / b - x / a));
+  }
+  lifts.sort();
+  return { low: lifts[24_999]!, median: lifts[499_999]!, high: lifts[974_999]! };
+}
+
+export default defineJob({
+  name: "flag-review",
+  input: snapshot,
+  timeoutSeconds: 120,
+  maxAttempts: 1,
+  run: (input, ctx) => summarize(input, ctx.signal),
+});
+```
+
+## Run it locally
+
+```ts title="review.ts"
+import { readFileSync, statSync } from "node:fs";
+import { Jobs } from "@primitivesystemsdev/sdk";
+import { z } from "zod";
+import job, { snapshot, summarize } from "./jobs/flag-review.ts";
+
+const runId = z.string().regex(/^run_[a-f0-9]{32}$/);
+const [action, arg] = process.argv.slice(2);
+function client() {
+  const apiKey = process.env.JOBS_API_KEY;
+  if (!apiKey) throw new Error("Missing server credential");
+  return new Jobs({ apiKey });
+}
+
+if (action === "collect") {
+  const id = runId.parse(arg);
+  const run = await client().runs.get(id);
+  if (run.id !== id || run.job !== job.name) throw new Error("Wrong run");
+  if (run.status === "succeeded") {
+    const bp = z.int().min(-10_000).max(10_000);
+    const result = z.strictObject({ low: bp, median: bp, high: bp })
+      .refine((r) => r.low <= r.median && r.median <= r.high);
+    console.log(JSON.stringify(result.parse(run.output)));
+  } else {
+    console.log(run.status);
+    process.exitCode = ["failed", "cancelled", "timed_out"].includes(run.status) ? 1 : 2;
+  }
+} else if (action === "local" || action === "submit") {
+  const name = z.string().regex(/^[a-z0-9-]{1,64}$/).parse(arg);
+  const file = "snapshots/" + name + ".json";
+  if (statSync(file).size > 32_768) throw new Error("Snapshot too large");
+  const input = snapshot.parse(JSON.parse(readFileSync(file, "utf8")));
+  if (action === "local") {
+    console.log(JSON.stringify(await summarize(input, new AbortController().signal)));
+  } else {
+    const receipt = await client().runs.create(job.name, {
+      input,
+      idempotencyKey: "flag-review/v1/" + name,
+    });
+    if (receipt.job !== job.name) throw new Error("Wrong job");
+    console.log(runId.parse(receipt.id));
+  }
+} else {
+  throw new Error("Use local NAME, submit NAME or collect RUN_ID");
+}
+```
+
+```sh
+node review.ts local example
+```
+
+Expect `{"low":1000,"median":1000,"high":1000}`. Each day has a ten percentage point difference and equal group sizes, so every resample gives the same answer. Swap the two arms on both days and all three values become -1000. The tiny fixture checks arithmetic only. Correlated days and small cohorts can make this range misleading. Keep rollout decisions separate.
+
+## Optional hosted run
+
+Create the deployment manifest next to the job. The worker has no network access and receives only the counts.
+
+```json title="jobs/flag-review.json"
+{
+  "name": "flag-review",
+  "timeoutSeconds": 120,
+  "maxAttempts": 1,
+  "inputSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["days"],
+    "properties": {
+      "days": {
+        "type": "array", "minItems": 2, "maxItems": 366,
+        "items": {
+          "type": "array", "minItems": 4, "maxItems": 4,
+          "items": { "type": "integer", "minimum": 0, "maximum": 1000000 }
+        }
+      }
+    }
+  }
+}
+```
+
+Use the [verified CLI installation instructions](https://primitivesystems.dev/docs/install) in a separate npm project on macOS or Linux. Set `CLI` to the absolute path to its `node_modules/.bin/primitivectl`. Back in `tools/flag-review`, install the bundler here so the CLI can resolve it. Validation runs offline.
+
+```sh
+npm install --workspaces=false --ignore-scripts --save-dev --save-exact esbuild@0.28.2
+"$CLI" validate jobs/flag-review.ts --json
+```
+
+Check [pricing](https://primitivesystems.dev/pricing) before continuing. A launched hosted attempt can incur charges even if it fails. Use a regular development project with available credit and a separately authorized deployment session. Review the deployment plan before applying it.
+
+```sh
+export JOBS_API_URL=https://primitivesystems.dev
+"$CLI" login --project PROJECT_ID --environment development --scopes read,run,deploy
+"$CLI" deploy --dry-run jobs/flag-review.ts --json
+"$CLI" deploy --apply DEPLOY_PLAN_ID --json
+"$CLI" jobs --json
+```
+
+Confirm the active job version. Give the trusted scheduler a project key restricted to `read,run` in `JOBS_API_KEY` and the same `JOBS_API_URL`. Keep both commands server-side. Do not create a public route for this script.
+
+```sh
+node review.ts submit example
+# Save the returned ID with this snapshot, then collect later.
+node review.ts collect RUN_ID
+```
+
+Use a unique, non-sensitive snapshot name per analysis. Persist the file before submitting. If the acknowledgement is lost, check the project for the original run. Repeat `submit` only if a first launch is still acceptable, with the same name, file, job version, project, and environment. The SDK sends the same idempotency key. Changing the name requests a new, potentially billable run. Use a new name for a corrected dataset.
+
+Collecting checks once. Exit code 2 means check again later with the same ID. Exit code 1 calls for investigation. Save a successful result before it expires.
