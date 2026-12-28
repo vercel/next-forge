@@ -84,7 +84,8 @@ import { z } from "zod";
 import job, { snapshot, summarize } from "./jobs/flag-review.ts";
 
 const runId = z.string().regex(/^run_[a-f0-9]{32}$/);
-const [action, arg] = process.argv.slice(2);
+const [action, arg, ...extra] = process.argv.slice(2);
+if (extra.length || arg?.startsWith("-")) throw new Error("Unexpected arguments. Use local NAME for an offline check.");
 function client() {
   const apiKey = process.env.JOBS_API_KEY;
   if (!apiKey) throw new Error("Missing server credential");
@@ -172,6 +173,8 @@ export JOBS_API_URL=https://primitivesystems.dev
 "$CLI" deploy --apply DEPLOY_PLAN_ID --json
 "$CLI" jobs --json
 ```
+
+The `--dry-run` flag above applies only to deployment. Use `node review.ts local example` to check the calculation offline.
 
 Confirm the active job version. Give the trusted scheduler a project key restricted to `read,run` in `JOBS_API_KEY` and the same `JOBS_API_URL`. Keep both commands server-side. Do not create a public route for this script.
 
