@@ -27,6 +27,11 @@ const getClientIp = (req: Request): string =>
 
 const isRateLimited = (ip: string): boolean => {
   const now = Date.now();
+  for (const [key, value] of rateLimitStore) {
+    if (now >= value.resetAt) {
+      rateLimitStore.delete(key);
+    }
+  }
   const entry = rateLimitStore.get(ip);
 
   if (!entry || now >= entry.resetAt) {
