@@ -9,7 +9,56 @@ import { createTools } from "./tools";
 import type { MyUIMessage } from "./types";
 import { createSystemPrompt } from "./utils";
 
-export const maxDuration = 800;
+export const maxDuration = 60;
+
+const MAX_MESSAGES = 20;
+const MAX_PAGE_TITLE_LENGTH = 200;
+const MAX_PAGE_URL_LENGTH = 500;
+const MAX_PAGE_CONTENT_LENGTH = 12_000;
+const RATE_LIMIT_WINDOW_MS = 60_000;
+const RATE_LIMIT_MAX_REQUESTS = 20;
+
+const rateLimitStore = new Map<string, { count: number; resetAt: number }>();
+
+const getClientIp = (req: Request): string =>
+  req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ||
+  req.headers.get("x-real-ip")?.trim() ||
+  "unknown";
+
+const isRateLimited = (ip: string): boolean => {
+  const now = Date.now();
+  const entry = rateLimitStore.get(ip);
+
+  if (!entry || now >= entry.resetAt) {
+    rateLimitStore.set(ip, { count: 1, resetAt: now + RATE_LIMIT_WINDOW_MS });
+    return false;
+  }
+
+  if (entry.count >= RATE_LIMIT_MAX_REQUESTS) {
+    return true;
+  }
+
+  entry.count += 1;
+  return false;
+};
+
+const isAllowedOrigin = (req: Request): boolean => {
+  const origin = req.headers.get("origin");
+  if (!origin) {
+    return true;
+  }
+
+  const host = req.headers.get("host");
+  if (!host) {
+    return false;
+  }
+
+  try {
+    return new URL(origin).host === host;
+  } catch {
+    return false;
+  }
+};
 
 interface RequestBody {
   currentRoute: string;
@@ -22,14 +71,35 @@ interface RequestBody {
 }
 
 export async function POST(req: Request) {
+  if (!isAllowedOrigin(req)) {
+    return new Response(JSON.stringify({ error: "Forbidden origin" }), {
+      status: 403,
+      headers: { "Content-Type": "application/json" },
+    });
+  }
+
+  if (isRateLimited(getClientIp(req))) {
+    return new Response(JSON.stringify({ error: "Too many requests" }), {
+      status: 429,
+      headers: { "Content-Type": "application/json" },
+    });
+  }
+
   try {
     const { messages, currentRoute, pageContext }: RequestBody =
       await req.json();
 
+    if (!Array.isArray(messages) || messages.length === 0) {
+      return new Response(JSON.stringify({ error: "Invalid messages" }), {
+        status: 400,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+
     // Filter out UI-only page context messages (they're just visual feedback)
-    const actualMessages = messages.filter(
-      (msg) => !msg.metadata?.isPageContext
-    );
+    const actualMessages = messages
+      .filter((msg) => !msg.metadata?.isPageContext)
+      .slice(-MAX_MESSAGES);
 
     // If pageContext is provided, prepend it to the last user message
     let processedMessages = actualMessages;
@@ -53,6 +123,19 @@ export async function POST(req: Request) {
           .map((part) => part.text)
           .join("\n");
 
+        const safeTitle = String(pageContext.title ?? "").slice(
+          0,
+          MAX_PAGE_TITLE_LENGTH
+        );
+        const safeUrl = String(pageContext.url ?? "").slice(
+          0,
+          MAX_PAGE_URL_LENGTH
+        );
+        const safeContent = String(pageContext.content ?? "").slice(
+          0,
+          MAX_PAGE_CONTENT_LENGTH
+        );
+
         processedMessages = [
           ...actualMessages.slice(0, -1),
           {
@@ -62,12 +145,12 @@ export async function POST(req: Request) {
                 type: "text",
                 text: `Here's the content from the current page:
 
-**Page:** ${pageContext.title}
-**URL:** ${pageContext.url}
+**Page:** ${safeTitle}
+**URL:** ${safeUrl}
 
 ---
 
-${pageContext.content}
+${safeContent}
 
 ---
 
@@ -85,7 +168,7 @@ User question: ${userQuestion}`,
         const result = streamText({
           model: "openai/gpt-4.1-mini",
           messages: convertToModelMessages(processedMessages),
-          stopWhen: stepCountIs(10),
+          stopWhen: stepCountIs(5),
           tools: createTools(writer),
           system: createSystemPrompt(currentRoute),
           prepareStep: ({ stepNumber }) => {
